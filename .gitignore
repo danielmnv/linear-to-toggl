@@ -5,7 +5,7 @@
 
 # Go build and test output
 /bin/
-/toggl-track-automation
+/linear-to-toggl
 *.test
 *.out
 

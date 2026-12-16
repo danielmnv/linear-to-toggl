@@ -1,4 +1,4 @@
-// Command toggl-track-automation fills Toggl Track with time entries for the
+// Command linear-to-toggl fills Toggl Track with time entries for the
 // Linear tickets assigned to you in the cycle that just ended.
 package main
 

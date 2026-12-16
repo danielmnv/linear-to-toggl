@@ -1,4 +1,4 @@
-# Toggl Track automation
+# linear-to-toggl
 
 Fills Toggl Track with time entries for the Linear tickets assigned to you in the 2-week cycle that just ended.
 
