@@ -72,48 +72,63 @@ func workdays(start, end time.Time, loc *time.Location, skip map[string]bool) []
 }
 
 // assign decides how many minutes each ticket gets on each day. It returns a
-// table indexed by day, then ticket. Tickets must be sorted by urgency. No
+// table indexed by day, then ticket. Tickets must be sorted by last open day. No
 // ticket gets more than its limit or any time outside its open days.
+//
+// When days are too crowded for every maximum, all tickets grow together as a
+// percentage of their maximum. A ticket stops growing when its open days have no
+// room left, so a large ticket can't push a small one out.
 func assign(days []string, free, limits []int, tickets []Ticket, loc *time.Location) [][]int {
-	want := make([][]int, len(days))
-	for d := range want {
-		want[d] = make([]int, len(tickets))
-	}
-	free = slices.Clone(free)
-	given := make([]int, len(tickets))
-	fill := func(upTo []int) {
+	// fill places the targets day by day, tickets that close first going first.
+	// If any placement fits all the targets, this one does.
+	fill := func(targets []int) (table [][]int, fits bool) {
+		left := slices.Clone(targets)
 		for d, day := range days {
+			row, room := make([]int, len(tickets)), free[d]
 			for i, t := range tickets {
-				first, last := t.openDays(loc)
-				if day < first || day > last {
-					continue
+				if first, last := t.openDays(loc); day >= first && day <= last {
+					row[i] = min(room, left[i])
+					left[i] -= row[i]
+					room -= row[i]
 				}
-				n := max(0, min(free[d], upTo[i]-given[i]))
-				want[d][i] += n
-				given[i] += n
-				free[d] -= n
+			}
+			table = append(table, row)
+		}
+		return table, !slices.ContainsFunc(left, func(n int) bool { return n > 0 })
+	}
+
+	targets := make([]int, len(tickets))
+	stopped := make([]bool, len(tickets))
+	for percent := 1; percent <= 100; percent++ {
+		for i, limit := range limits {
+			if stopped[i] {
+				continue
+			}
+			before := targets[i]
+			// Round up, so every ticket gets at least one step if there is room.
+			steps := (limit*percent + 100*quantum - 1) / (100 * quantum)
+			targets[i] = min(limit, steps*quantum)
+			if targets[i] == before {
+				continue
+			}
+			if _, fits := fill(targets); !fits {
+				targets[i] = before
+				stopped[i] = true
 			}
 		}
 	}
-
-	available, asked := 0, 0
-	for _, f := range free {
-		available += f
-	}
-	for _, l := range limits {
-		asked += l
-	}
-	// Not enough time for every ticket's maximum: give each its share first, so
-	// the most urgent tickets don't take everything.
-	if asked > available {
-		shares := make([]int, len(limits))
-		for i, l := range limits {
-			shares[i] = l * available / asked / quantum * quantum
+	// Use up minutes smaller than one step, left by entries of odd length.
+	for i, limit := range limits {
+		for targets[i] < limit {
+			targets[i]++
+			if _, fits := fill(targets); !fits {
+				targets[i]--
+				break
+			}
 		}
-		fill(shares)
 	}
-	fill(limits)
-	return want
+	table, _ := fill(targets)
+	return table
 }
 
 type span struct{ from, to int } // minutes after local midnight

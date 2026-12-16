@@ -143,6 +143,25 @@ func TestTicketsShareTimeWhenThereIsNotEnough(t *testing.T) {
 	}
 }
 
+func TestLargeTicketDoesNotPushOutSmallOne(t *testing.T) {
+	loc := mustLoc(t, "America/Chicago")
+	// Two crowded days followed by three with nothing open. The large ticket
+	// closes first, so it is placed first.
+	tickets := []Ticket{
+		ticket("E-1", 3, "2026-12-07", "2026-12-08"),
+		ticket("E-2", 0, "2026-12-07", "2026-12-08"),
+		ticket("E-3", 2, "2026-12-07", "2026-12-08"),
+	}
+	r := mustPlan(t, testConfig(t), week, loc, tickets, nil)
+	_, byTicket := totals(asEntries(r.Planned), loc)
+	if byTicket["E-2"] < 45 || byTicket["E-3"] < 180 || byTicket["E-1"] < 705 {
+		t.Errorf("want about 76%% of each maximum, got %v", byTicket)
+	}
+	if !slices.Equal(r.Missing, []int{0, 0, 480, 480, 480}) {
+		t.Errorf("missing: %v", r.Missing)
+	}
+}
+
 func TestHandLoggedTimeOnlyUsesUpTheDay(t *testing.T) {
 	loc := mustLoc(t, "America/Chicago")
 	at := func(day, h, m int) time.Time { return time.Date(2026, 12, day, h, m, 0, 0, loc) }
