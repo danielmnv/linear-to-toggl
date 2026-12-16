@@ -1,0 +1,45 @@
+name: Log hours
+
+on:
+  schedule:
+    # Mondays 15:17 UTC (9:17 CST). The program exits without writing
+    # unless a Linear cycle ended in the last 7 days.
+    - cron: "17 15 * * 1"
+  workflow_dispatch:
+    inputs:
+      cycle:
+        description: "Cycle number (empty = the cycle that just ended)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Only show the entries, don't write them"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Two runs at once could log the same time twice.
+concurrency:
+  group: log-hours
+  cancel-in-progress: false
+
+jobs:
+  log-hours:
+    runs-on: ubuntu-latest
+    # Leaves room to wait for Toggl's hourly quota to reset.
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go test ./...
+      - name: Log hours
+        env:
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          TOGGL_API_TOKEN: ${{ secrets.TOGGL_API_TOKEN }}
+          CYCLE: ${{ inputs.cycle }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: go run . --cycle="${CYCLE:-0}" --dry-run="${DRY_RUN:-false}"
