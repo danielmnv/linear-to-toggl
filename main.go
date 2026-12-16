@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"text/tabwriter"
 	"time"
 	_ "time/tzdata"
@@ -21,7 +22,7 @@ const recent = 7 * 24 * time.Hour
 
 func main() {
 	dryRun := flag.Bool("dry-run", false, "show the entries without writing them")
-	cycle := flag.Int("cycle", 0, "cycle number (default: the cycle that ended in the last 7 days)")
+	day := flag.String("date", "", "any day inside the cycle, as YYYY-MM-DD (default: the cycle that ended in the last 7 days)")
 	configPath := flag.String("config", "config.json", "config file")
 	flag.Parse()
 
@@ -40,7 +41,16 @@ func main() {
 			return err
 		}
 		app.Config = cfg
-		return app.run(context.Background(), *cycle, *dryRun)
+		var date *time.Time
+		if *day != "" {
+			d, err := time.Parse(dateLayout, *day)
+			if err != nil {
+				return fmt.Errorf("--date must look like 2026-12-01, got %q", *day)
+			}
+			d = d.Add(12 * time.Hour) // midday, so time zones can't shift it to another day
+			date = &d
+		}
+		return app.run(context.Background(), date, *dryRun)
 	}()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -56,34 +66,50 @@ type App struct {
 	Now    time.Time
 }
 
-func (a *App) run(ctx context.Context, number int, dryRun bool) error {
-	team, err := a.Linear.team(ctx, a.Config.TeamKey)
+func (a *App) run(ctx context.Context, date *time.Time, dryRun bool) error {
+	teams, err := a.Linear.teams(ctx, a.Config.TeamKeys)
 	if err != nil {
 		return err
 	}
-	cycle, err := a.Linear.pastCycle(ctx, team.ID, number, a.Now)
+	cycles, others, err := a.Linear.pastCycles(ctx, teams, date, a.Now)
 	if err != nil {
 		return err
 	}
-	if cycle == nil || (number == 0 && a.Now.Sub(cycle.EndsAt) >= recent) {
+	if len(cycles) == 0 && date != nil {
+		return fmt.Errorf("no cycle contains %s", date.Format(dateLayout))
+	}
+	if len(cycles) == 0 || (date == nil && a.Now.Sub(cycles[0].EndsAt) >= recent) {
 		fmt.Fprintln(a.Out, "No cycle ended in the last 7 days. Nothing to do.")
 		return nil
 	}
-	teamLoc, err := time.LoadLocation(team.Timezone)
+	main := cycles[0]
+	teamLoc, err := time.LoadLocation(main.Team.Timezone)
 	if err != nil {
 		return fmt.Errorf("linear team timezone: %w", err)
 	}
-	days := workdays(cycle.StartsAt, cycle.EndsAt, teamLoc, a.Config.skip)
-	fmt.Fprintf(a.Out, "Cycle %.0f (%s): %s to %s, %d workdays\n", cycle.Number, team.Key,
-		cycle.StartsAt.In(teamLoc).Format(dateLayout), cycle.EndsAt.Add(-time.Second).In(teamLoc).Format(dateLayout), len(days))
+	days := workdays(main.StartsAt, main.EndsAt, teamLoc, a.Config.skip)
+	fmt.Fprintf(a.Out, "Cycle %s to %s, %d workdays\n", main.StartsAt.In(teamLoc).Format(dateLayout),
+		main.EndsAt.Add(-time.Second).In(teamLoc).Format(dateLayout), len(days))
+	for _, c := range others {
+		fmt.Fprintf(a.Out, "Warning: skipped %s cycle %.0f, it ended on a different date (%s)\n", c.Team.Key, c.Number, c.EndsAt.Format(dateLayout))
+	}
 	if len(days) == 0 {
 		fmt.Fprintln(a.Out, "Every workday is in skipDates. Nothing to do.")
 		return nil
 	}
 
-	tickets, err := a.Linear.tickets(ctx, cycle)
-	if err != nil {
-		return err
+	var tickets []Ticket
+	for _, c := range cycles {
+		found, err := a.Linear.tickets(ctx, &c)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Out, "  %s cycle %.0f: %d tickets\n", c.Team.Key, c.Number, len(found))
+		for _, t := range found {
+			if !slices.ContainsFunc(tickets, func(x Ticket) bool { return x.Identifier == t.Identifier }) {
+				tickets = append(tickets, t)
+			}
+		}
 	}
 	if len(tickets) == 0 {
 		return errors.New("no completed or started tickets assigned to you in this cycle")

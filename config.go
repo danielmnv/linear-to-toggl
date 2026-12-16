@@ -11,8 +11,8 @@ import (
 const dateLayout = "2006-01-02"
 
 type Config struct {
-	// TeamKey is the Linear team prefix (e.g. "ENG"). Optional with a single team.
-	TeamKey string `json:"teamKey"`
+	// TeamKeys limits the run to these Linear teams (e.g. "ENG"). Empty means all your teams.
+	TeamKeys []string `json:"teamKeys"`
 	// WorkspaceID is the Toggl workspace. 0 means the user's default workspace.
 	WorkspaceID int64   `json:"workspaceId"`
 	HoursPerDay float64 `json:"hoursPerDay"`

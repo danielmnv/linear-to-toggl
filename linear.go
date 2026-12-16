@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -31,6 +31,7 @@ type Cycle struct {
 	StartsAt    time.Time  `json:"startsAt"`
 	EndsAt      time.Time  `json:"endsAt"`
 	CompletedAt *time.Time `json:"completedAt"`
+	Team        Team       `json:"team"`
 }
 
 type issueNode struct {
@@ -86,8 +87,8 @@ func (l *Linear) query(ctx context.Context, q string, vars map[string]any, out a
 	return json.Unmarshal(env.Data, out)
 }
 
-// team returns the configured team, or the only team if none is configured.
-func (l *Linear) team(ctx context.Context, key string) (*Team, error) {
+// teams returns the user's teams, limited to keys when any are given.
+func (l *Linear) teams(ctx context.Context, keys []string) ([]Team, error) {
 	var r struct {
 		Viewer struct {
 			Teams struct {
@@ -98,64 +99,76 @@ func (l *Linear) team(ctx context.Context, key string) (*Team, error) {
 	if err := l.query(ctx, `query { viewer { teams(first: 100) { nodes { id key name timezone } } } }`, nil, &r); err != nil {
 		return nil, err
 	}
-	teams := r.Viewer.Teams.Nodes
-	if key == "" && len(teams) == 1 {
-		return &teams[0], nil
+	mine := r.Viewer.Teams.Nodes
+	if len(keys) == 0 {
+		return mine, nil
 	}
 	var names []string
-	for i, t := range teams {
-		if key != "" && strings.EqualFold(t.Key, key) {
-			return &teams[i], nil
-		}
+	for _, t := range mine {
 		names = append(names, fmt.Sprintf("%s (%s)", t.Key, t.Name))
 	}
-	if key == "" {
-		return nil, fmt.Errorf("set teamKey in config.json. Your Linear teams: %s", strings.Join(names, ", "))
+	var out []Team
+	for _, key := range keys {
+		i := slices.IndexFunc(mine, func(t Team) bool { return strings.EqualFold(t.Key, key) })
+		if i < 0 {
+			return nil, fmt.Errorf("you are not in Linear team %q. Your teams: %s", key, strings.Join(names, ", "))
+		}
+		out = append(out, mine[i])
 	}
-	return nil, fmt.Errorf("you are not in Linear team %q. Your teams: %s", key, strings.Join(names, ", "))
+	return out, nil
 }
 
-// pastCycle returns cycle number, or the latest ended one when number is 0.
-// It returns nil if no cycle ended in the last 60 days.
-func (l *Linear) pastCycle(ctx context.Context, teamID string, number int, now time.Time) (*Cycle, error) {
-	filter := map[string]any{"team": map[string]any{"id": map[string]any{"eq": teamID}}}
-	if number > 0 {
-		filter["number"] = map[string]any{"eq": number}
+// pastCycles returns one ended cycle per team: the ones containing date, or the
+// latest ones when date is nil. The first result is the one that ended last.
+// Teams whose cycle ended more than a day earlier are on another schedule and
+// are returned separately.
+func (l *Linear) pastCycles(ctx context.Context, teams []Team, date *time.Time, now time.Time) (cycles, others []Cycle, err error) {
+	ids := make([]string, len(teams))
+	byID := map[string]Team{}
+	for i, t := range teams {
+		ids[i] = t.ID
+		byID[t.ID] = t
+	}
+	stamp := func(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+	filter := map[string]any{"team": map[string]any{"id": map[string]any{"in": ids}}}
+	if date != nil {
+		filter["startsAt"] = map[string]any{"lte": stamp(*date)}
+		filter["endsAt"] = map[string]any{"gt": stamp(*date)}
 	} else {
-		filter["endsAt"] = map[string]any{
-			"gte": now.AddDate(0, 0, -60).UTC().Format(time.RFC3339),
-			"lte": now.UTC().Format(time.RFC3339),
-		}
+		filter["endsAt"] = map[string]any{"gte": stamp(now.AddDate(0, 0, -30)), "lte": stamp(now)}
 	}
 	var r struct {
 		Cycles struct {
 			Nodes []Cycle `json:"nodes"`
 		} `json:"cycles"`
 	}
-	err := l.query(ctx, `query($filter: CycleFilter) {
-		cycles(filter: $filter, first: 100, includeArchived: true) {
-			nodes { id number startsAt endsAt completedAt }
+	err = l.query(ctx, `query($filter: CycleFilter) {
+		cycles(filter: $filter, first: 250, includeArchived: true) {
+			nodes { id number startsAt endsAt completedAt team { id } }
 		}
 	}`, map[string]any{"filter": filter}, &r)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var latest *Cycle
-	for i, c := range r.Cycles.Nodes {
-		if latest == nil || c.EndsAt.After(latest.EndsAt) {
-			latest = &r.Cycles.Nodes[i]
+	nodes := r.Cycles.Nodes
+	slices.SortStableFunc(nodes, func(a, b Cycle) int { return b.EndsAt.Compare(a.EndsAt) })
+	seen := map[string]bool{}
+	for _, c := range nodes {
+		if seen[c.Team.ID] {
+			continue
 		}
-	}
-	if latest == nil {
-		if number > 0 {
-			return nil, fmt.Errorf("cycle %d not found", number)
+		seen[c.Team.ID] = true
+		c.Team = byID[c.Team.ID]
+		if c.EndsAt.After(now) {
+			return nil, nil, fmt.Errorf("%s cycle %.0f has not ended yet (ends %s)", c.Team.Key, c.Number, c.EndsAt.Format(dateLayout))
 		}
-		return nil, nil
+		if len(cycles) > 0 && cycles[0].EndsAt.Sub(c.EndsAt) > 24*time.Hour {
+			others = append(others, c)
+			continue
+		}
+		cycles = append(cycles, c)
 	}
-	if latest.EndsAt.After(now) {
-		return nil, fmt.Errorf("cycle %d has not ended yet (ends %s)", number, latest.EndsAt.Format(dateLayout))
-	}
-	return latest, nil
+	return cycles, others, nil
 }
 
 // tickets returns the user's tickets worked on in the cycle: the completed
@@ -163,7 +176,7 @@ func (l *Linear) pastCycle(ctx context.Context, teamID string, number int, now t
 // moves unfinished tickets to the next cycle, so they need their own list.
 func (l *Linear) tickets(ctx context.Context, c *Cycle) ([]Ticket, error) {
 	if c.CompletedAt == nil {
-		return nil, errors.New("Linear has not closed this cycle yet, so unfinished tickets are unknown. Try again later")
+		return nil, fmt.Errorf("Linear has not closed %s cycle %.0f yet, so unfinished tickets are unknown. Try again later", c.Team.Key, c.Number)
 	}
 	done, err := l.issues(ctx, c.ID, "issues")
 	if err != nil {

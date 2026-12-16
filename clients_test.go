@@ -14,7 +14,7 @@ import (
 
 const issueFmt = `{"identifier":%q,"title":"T","estimate":%s,"startedAt":%s,"completedAt":null,"state":{"type":%q},"project":%s}`
 
-// fakeLinear serves one team and the cycle Nov 30 - Dec 13, 2026 (Chicago).
+// fakeLinear serves three teams and the cycle Nov 30 - Dec 13, 2026 (Chicago).
 func fakeLinear(t *testing.T) *httptest.Server {
 	t.Helper()
 	page := func(next bool, cursor string, issues ...string) string {
@@ -33,11 +33,20 @@ func fakeLinear(t *testing.T) *httptest.Server {
 		json.NewDecoder(r.Body).Decode(&body)
 		switch {
 		case strings.Contains(body.Query, "viewer"):
-			fmt.Fprint(w, `{"data":{"viewer":{"teams":{"nodes":[{"id":"t1","key":"ENG","name":"Eng","timezone":"America/Chicago"}]}}}}`)
+			fmt.Fprint(w, `{"data":{"viewer":{"teams":{"nodes":[{"id":"t1","key":"ENG","name":"Eng","timezone":"America/Chicago"},{"id":"t2","key":"WEB","name":"Web","timezone":"America/Chicago"},{"id":"t3","key":"OPS","name":"Ops","timezone":"America/Chicago"}]}}}}`)
 		case strings.Contains(body.Query, "cycles("):
 			fmt.Fprint(w, `{"data":{"cycles":{"nodes":[
-				{"id":"c1","number":41,"startsAt":"2026-11-16T06:00:00Z","endsAt":"2026-11-30T06:00:00Z","completedAt":"2026-11-30T06:00:05Z"},
-				{"id":"c2","number":42,"startsAt":"2026-11-30T06:00:00Z","endsAt":"2026-12-14T06:00:00Z","completedAt":"2026-12-14T06:00:05Z"}]}}}`)
+				{"id":"c1","number":41,"startsAt":"2026-11-16T06:00:00Z","endsAt":"2026-11-30T06:00:00Z","completedAt":"2026-11-30T06:00:05Z","team":{"id":"t1"}},
+				{"id":"c2","number":42,"startsAt":"2026-11-30T06:00:00Z","endsAt":"2026-12-14T06:00:00Z","completedAt":"2026-12-14T06:00:05Z","team":{"id":"t1"}},
+				{"id":"w9","number":9,"startsAt":"2026-11-30T05:00:00Z","endsAt":"2026-12-14T05:00:00Z","completedAt":"2026-12-14T05:00:05Z","team":{"id":"t2"}},
+				{"id":"o3","number":3,"startsAt":"2026-11-23T06:00:00Z","endsAt":"2026-12-07T06:00:00Z","completedAt":"2026-12-07T06:00:05Z","team":{"id":"t3"}}]}}}`)
+		case body.Variables["id"] == "w9":
+			// ENG-1 is repeated to check that a ticket is counted once.
+			fmt.Fprint(w, page(false, "",
+				fmt.Sprintf(issueFmt, "WEB-1", "2", `"2026-12-02T15:00:00Z"`, "completed", "null"),
+				fmt.Sprintf(issueFmt, "ENG-1", "5", `"2026-12-01T15:00:00Z"`, "completed", `{"name":"Checkout"}`)))
+		case body.Variables["id"] != "c2":
+			t.Errorf("read tickets of cycle %v", body.Variables["id"])
 		case strings.Contains(body.Query, "uncompletedIssuesUponClose"):
 			fmt.Fprint(w, page(false, "",
 				fmt.Sprintf(issueFmt, "ENG-4", "2", `"2026-12-10T15:00:00Z"`, "started", "null"),
@@ -120,7 +129,7 @@ var monday = time.Date(2026, 12, 14, 15, 17, 0, 0, time.UTC)
 func TestRunWritesCycleOnce(t *testing.T) {
 	s := &togglState{projects: goodProjects, limited: true}
 	app, out, slept := newApp(t, s, monday)
-	if err := app.run(context.Background(), 0, false); err != nil {
+	if err := app.run(context.Background(), nil, false); err != nil {
 		t.Fatal(err)
 	}
 	seconds := map[string]float64{}
@@ -135,12 +144,15 @@ func TestRunWritesCycleOnce(t *testing.T) {
 	if total != 80*3600 {
 		t.Errorf("logged %v hours, want 80", total/3600)
 	}
-	// Points 5, 1 (no estimate) and 2.
-	if seconds["ENG-1"] != 50*3600 || seconds["ENG-3"] != 10*3600 || seconds["ENG-4"] != 20*3600 || len(seconds) != 3 {
+	// Points 5, 1 (no estimate), 2 and 2 from the second team.
+	if seconds["ENG-1"] != 40*3600 || seconds["ENG-3"] != 8*3600 || seconds["ENG-4"] != 16*3600 || seconds["WEB-1"] != 16*3600 || len(seconds) != 4 {
 		t.Errorf("seconds per ticket: %v", seconds)
 	}
 	if project["ENG-1"] != 10 || project["ENG-3"] != 20 {
 		t.Errorf("projects: %v", project)
+	}
+	if !strings.Contains(out.String(), "skipped OPS cycle 3") {
+		t.Errorf("no warning about the team on another schedule:\n%s", out)
 	}
 	waited := false
 	for _, d := range *slept {
@@ -152,7 +164,7 @@ func TestRunWritesCycleOnce(t *testing.T) {
 
 	before := len(s.entries)
 	out.Reset()
-	if err := app.run(context.Background(), 0, false); err != nil {
+	if err := app.run(context.Background(), nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.entries) != before || !strings.Contains(out.String(), "0 new entries") {
@@ -163,7 +175,7 @@ func TestRunWritesCycleOnce(t *testing.T) {
 func TestDryRunWritesNothing(t *testing.T) {
 	s := &togglState{projects: goodProjects}
 	app, out, _ := newApp(t, s, monday)
-	if err := app.run(context.Background(), 0, true); err != nil {
+	if err := app.run(context.Background(), nil, true); err != nil {
 		t.Fatal(err)
 	}
 	if s.posts != 0 || !strings.Contains(out.String(), "80:00") {
@@ -174,7 +186,7 @@ func TestDryRunWritesNothing(t *testing.T) {
 func TestOffWeekDoesNothing(t *testing.T) {
 	s := &togglState{projects: goodProjects}
 	app, out, _ := newApp(t, s, monday.AddDate(0, 0, 7))
-	if err := app.run(context.Background(), 0, false); err != nil {
+	if err := app.run(context.Background(), nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if s.posts != 0 || !strings.Contains(out.String(), "Nothing to do") {
@@ -185,7 +197,7 @@ func TestOffWeekDoesNothing(t *testing.T) {
 func TestMissingProjectStopsBeforeWriting(t *testing.T) {
 	s := &togglState{projects: `[]`}
 	app, _, _ := newApp(t, s, monday)
-	err := app.run(context.Background(), 0, false)
+	err := app.run(context.Background(), nil, false)
 	if err == nil || !strings.Contains(err.Error(), "Checkout") || !strings.Contains(err.Error(), "General Backlog") {
 		t.Errorf("want both missing projects listed, got %v", err)
 	}

@@ -6,6 +6,7 @@ Fills Toggl Track with time entries for the Linear tickets assigned to you in th
 
 - Each workday (Mon-Fri) is filled up to `hoursPerDay`. Time already in Toggl counts toward it and is never changed.
 - Hours are split by ticket estimate, in 15-minute steps. A missing or zero estimate counts as 1 point.
+- Tickets from all your Linear teams are combined. A team whose cycle ended on a different date is skipped with a warning.
 - Tickets included: completed in the cycle, or started but unfinished when it closed. Canceled, duplicate and never-started tickets are ignored.
 - The Toggl project has the same name as the Linear project. Tickets with no project go to `General Backlog`.
 - Entries are tagged `linear-auto`. Running again adds only what is missing.
@@ -22,7 +23,7 @@ set -a; source .env; set +a
 
 go run . --dry-run            # show entries for the cycle that just ended
 go run .                      # write them
-go run . --cycle 42 --dry-run # a specific past cycle
+go run . --date 2026-12-01 --dry-run # the past cycle containing that day
 go test ./...
 ```
 
@@ -30,7 +31,7 @@ go test ./...
 
 | Setting | Meaning |
 |---|---|
-| `teamKey` | Linear team prefix, such as `ENG`. Needed only if you are in several teams |
+| `teamKeys` | Linear teams to include, such as `["FRO", "FDN"]`. Empty means all your teams |
 | `workspaceId` | Toggl workspace ID. `0` uses your default workspace |
 | `hoursPerDay`, `dayStart` | Daily target and time of the first entry |
 | `skipDates` | Holidays and days off, such as `["2026-12-25"]` |

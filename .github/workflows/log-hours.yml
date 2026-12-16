@@ -7,8 +7,8 @@ on:
     - cron: "17 15 * * 1"
   workflow_dispatch:
     inputs:
-      cycle:
-        description: "Cycle number (empty = the cycle that just ended)"
+      date:
+        description: "Any day inside the cycle, YYYY-MM-DD (empty = the cycle that just ended)"
         required: false
         default: ""
       dry_run:
@@ -40,6 +40,6 @@ jobs:
         env:
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           TOGGL_API_TOKEN: ${{ secrets.TOGGL_API_TOKEN }}
-          CYCLE: ${{ inputs.cycle }}
+          CYCLE_DATE: ${{ inputs.date }}
           DRY_RUN: ${{ inputs.dry_run }}
-        run: go run . --cycle="${CYCLE:-0}" --dry-run="${DRY_RUN:-false}"
+        run: go run . --date="$CYCLE_DATE" --dry-run="${DRY_RUN:-false}"
