@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -17,6 +19,9 @@ type Config struct {
 	WorkspaceID int64   `json:"workspaceId"`
 	HoursPerDay float64 `json:"hoursPerDay"`
 	DayStart    string  `json:"dayStart"`
+	// EstimateHours is the most time a ticket can get, by Linear estimate.
+	// "none" covers tickets with no estimate or an estimate of 0.
+	EstimateHours map[string]float64 `json:"estimateHours"`
 	// SkipDates are holidays and days off, as YYYY-MM-DD.
 	SkipDates       []string `json:"skipDates"`
 	FallbackProject string   `json:"fallbackProject"`
@@ -64,6 +69,17 @@ func (c *Config) prepare() error {
 	if c.FallbackProject == "" {
 		return errors.New("fallbackProject is required")
 	}
+	if _, ok := c.EstimateHours["none"]; !ok {
+		return errors.New(`estimateHours needs a "none" value for tickets with no estimate`)
+	}
+	for key, h := range c.EstimateHours {
+		if h < 0 {
+			return fmt.Errorf("estimateHours %q can't be negative", key)
+		}
+		if n, err := strconv.ParseFloat(key, 64); key != "none" && (err != nil || n <= 0 || estimateKey(n) != key) {
+			return fmt.Errorf("estimateHours keys must be \"none\" or a number above 0, got %q", key)
+		}
+	}
 	c.skip = map[string]bool{}
 	for _, d := range c.SkipDates {
 		if _, err := time.Parse(dateLayout, d); err != nil {
@@ -72,4 +88,18 @@ func (c *Config) prepare() error {
 		c.skip[d] = true
 	}
 	return nil
+}
+
+func estimateKey(estimate float64) string {
+	if estimate <= 0 {
+		return "none"
+	}
+	return strconv.FormatFloat(estimate, 'f', -1, 64)
+}
+
+// maxMinutes returns the most time the ticket can get. It is false when the
+// estimate is not listed in estimateHours.
+func (c *Config) maxMinutes(t Ticket) (int, bool) {
+	h, ok := c.EstimateHours[estimateKey(t.Estimate)]
+	return int(math.Round(h * 60)), ok
 }

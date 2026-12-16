@@ -1,7 +1,11 @@
 package main
 
 import (
+	"fmt"
+	"maps"
+	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -17,19 +21,37 @@ func mustLoc(t *testing.T, name string) *time.Location {
 
 func testConfig(t *testing.T) *Config {
 	t.Helper()
-	c := &Config{HoursPerDay: 8, DayStart: "09:00", FallbackProject: "General Backlog"}
+	c := &Config{HoursPerDay: 8, DayStart: "09:00", FallbackProject: "General Backlog",
+		EstimateHours: map[string]float64{"none": 1, "1": 1, "2": 4, "3": 16, "5": 40}}
 	if err := c.prepare(); err != nil {
 		t.Fatal(err)
 	}
 	return c
 }
 
-func ticket(id string, estimate float64, started string) Ticket {
-	s, err := time.Parse(dateLayout, started)
-	if err != nil {
-		panic(err)
+// ticket builds a ticket open between two dates. Empty dates are left unset.
+func ticket(id string, estimate float64, started, completed string) Ticket {
+	at := func(day string) *time.Time {
+		if day == "" {
+			return nil
+		}
+		d, err := time.Parse(dateLayout, day)
+		if err != nil {
+			panic(err)
+		}
+		d = d.Add(18 * time.Hour) // midday in Chicago
+		return &d
 	}
-	return Ticket{Identifier: id, Title: "Title " + id, Estimate: estimate, StartedAt: &s}
+	return Ticket{Identifier: id, Title: "Title " + id, Estimate: estimate, StartedAt: at(started), CompletedAt: at(completed)}
+}
+
+func mustPlan(t *testing.T, cfg *Config, days []string, loc *time.Location, tickets []Ticket, existing []Entry) *Result {
+	t.Helper()
+	r, err := plan(cfg, days, loc, tickets, existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 // asEntries turns a plan into what Toggl would return after writing it.
@@ -87,109 +109,167 @@ func TestWorkdaysAcrossDaylightSaving(t *testing.T) {
 	}
 }
 
-func TestSplit(t *testing.T) {
-	tickets := []Ticket{{Identifier: "A", Estimate: 3}, {Identifier: "B", Estimate: 5}, {Identifier: "C"}}
-	for _, total := range []int{0, 15, 480, 4800, 4807} {
-		got := split(total, tickets)
-		sum := 0
-		for _, m := range got {
-			sum += m
-		}
-		if sum != total {
-			t.Errorf("split(%d) = %v adds up to %d", total, got, sum)
-		}
+var week = []string{"2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"}
+
+func TestTicketsGetTheirMaximumAndGapsAreReported(t *testing.T) {
+	loc := mustLoc(t, "America/Chicago")
+	tickets := []Ticket{
+		ticket("E-1", 2, "2026-12-07", "2026-12-07"),
+		ticket("E-2", 3, "2026-12-08", "2026-12-08"), // 16h allowed, but open for one day only
+		ticket("E-3", 0, "", "2026-12-07"),           // no start date and no estimate
+		ticket("E-4", 1, "2026-12-11", ""),
 	}
-	// 4800 minutes over 3+5+1 points, in 15-minute steps.
-	if got := split(4800, tickets); !slices.Equal(got, []int{1605, 2670, 525}) {
-		t.Errorf("got %v", got)
+	r := mustPlan(t, testConfig(t), week, loc, tickets, nil)
+	entries := asEntries(r.Planned)
+	checkNoOverlap(t, entries)
+	byDay, byTicket := totals(entries, loc)
+	if byTicket["E-1"] != 240 || byTicket["E-2"] != 480 || byTicket["E-3"] != 60 || byTicket["E-4"] != 60 {
+		t.Errorf("minutes per ticket: %v", byTicket)
 	}
-	if got := split(960, []Ticket{{Estimate: 1}, {}}); !slices.Equal(got, []int{480, 480}) {
-		t.Errorf("missing estimate should count as 1 point, got %v", got)
+	if byDay["2026-12-07"] != 300 || byDay["2026-12-08"] != 480 || byDay["2026-12-11"] != 60 {
+		t.Errorf("minutes per day: %v", byDay)
+	}
+	if !slices.Equal(r.Missing, []int{180, 0, 480, 480, 420}) {
+		t.Errorf("missing: %v", r.Missing)
 	}
 }
 
-func TestPlanFillsEveryDay(t *testing.T) {
-	cfg := testConfig(t)
+func TestTicketsShareTimeWhenThereIsNotEnough(t *testing.T) {
 	loc := mustLoc(t, "America/Chicago")
-	days := []string{"2026-12-07", "2026-12-08", "2026-12-09"}
-	tickets := []Ticket{ticket("E-2", 5, "2026-12-08"), ticket("E-1", 3, "2026-12-07"), ticket("E-3", 0, "2026-12-09")}
-	p := plan(cfg, days, loc, tickets, nil)
-	byDay, _ := totals(asEntries(p), loc)
-	for _, d := range days {
-		if byDay[d] != 480 {
-			t.Errorf("%s has %d minutes", d, byDay[d])
-		}
+	tickets := []Ticket{ticket("E-1", 3, "2026-12-07", ""), ticket("E-2", 3, "2026-12-07", "")}
+	_, byTicket := totals(asEntries(mustPlan(t, testConfig(t), week[:2], loc, tickets, nil).Planned), loc)
+	if byTicket["E-1"] != 480 || byTicket["E-2"] != 480 {
+		t.Errorf("want an even share, got %v", byTicket)
 	}
-	if p[0].Ticket.Identifier != "E-1" || p[0].Start.Format("15:04") != "09:00" {
-		t.Errorf("first entry should be the earliest ticket at 09:00, got %s at %s", p[0].Ticket.Identifier, p[0].Start)
-	}
-	checkNoOverlap(t, asEntries(p))
 }
 
-func TestPlanKeepsDaylightSavingWallClock(t *testing.T) {
+func TestHandLoggedTimeOnlyUsesUpTheDay(t *testing.T) {
 	loc := mustLoc(t, "America/Chicago")
-	p := plan(testConfig(t), []string{"2027-03-12", "2027-03-15"}, loc, []Ticket{ticket("E-1", 1, "2027-03-12")}, nil)
+	at := func(day, h, m int) time.Time { return time.Date(2026, 12, day, h, m, 0, 0, loc) }
+	existing := []Entry{
+		{Description: "E-1 Title E-1", Start: at(7, 9, 0), Stop: at(7, 14, 15)}, // more than its maximum
+		{Description: "Standup", Start: at(8, 10, 0), Stop: at(8, 10, 37)},
+		{Description: "Late deploy", Start: at(8, 23, 0), Stop: at(9, 1, 0)},
+		{Description: "Day off", Start: at(10, 9, 0), Stop: at(10, 17, 0)},
+	}
+	tickets := []Ticket{ticket("E-1", 2, "2026-12-07", "2026-12-08"), ticket("E-2", 5, "2026-12-07", "")}
+	r := mustPlan(t, testConfig(t), week, loc, tickets, existing)
+	added := asEntries(r.Planned)
+	checkNoOverlap(t, append(slices.Clone(added), existing...))
+	byDay, byTicket := totals(added, loc)
+	// The same hours logged on something else must give the same result.
+	existing[0].Description = "Other work"
+	_, unrelated := totals(asEntries(mustPlan(t, testConfig(t), week, loc, tickets, existing).Planned), loc)
+	if byTicket["E-1"] == 0 || !maps.Equal(byTicket, unrelated) {
+		t.Errorf("hand-logged time on E-1 changed its share: %v, want %v", byTicket, unrelated)
+	}
+	if byDay["2026-12-07"] != 165 || byDay["2026-12-08"] != 383 || byDay["2026-12-09"] != 420 || byDay["2026-12-10"] != 0 || byDay["2026-12-11"] != 480 {
+		t.Errorf("new minutes per day: %v", byDay)
+	}
+}
+
+func TestDaylightSavingKeepsWallClock(t *testing.T) {
+	loc := mustLoc(t, "America/Chicago")
+	r := mustPlan(t, testConfig(t), []string{"2027-03-12", "2027-03-15"}, loc, []Ticket{ticket("E-1", 3, "2027-03-12", "")}, nil)
+	p := r.Planned
 	if len(p) != 2 || p[0].Start.UTC().Hour() != 15 || p[1].Start.UTC().Hour() != 14 {
 		t.Errorf("want 09:00 local on both days, got %v", p)
 	}
 }
 
-func TestPlanWorksAroundExistingEntries(t *testing.T) {
-	cfg := testConfig(t)
-	loc := mustLoc(t, "America/Chicago")
-	at := func(day, h, m int) time.Time { return time.Date(2026, 12, day, h, m, 0, 0, loc) }
-	existing := []Entry{
-		{Description: "Standup", Start: at(7, 10, 0), Stop: at(7, 10, 37)},
-		{Description: "Day off", Start: at(8, 9, 0), Stop: at(8, 17, 0)},
-		{Description: "Late deploy", Start: at(8, 23, 0), Stop: at(9, 1, 0)},
-	}
-	p := plan(cfg, []string{"2026-12-07", "2026-12-08", "2026-12-09"}, loc, []Ticket{ticket("E-1", 2, "2026-12-07"), ticket("E-2", 1, "2026-12-07")}, existing)
-	all := append(asEntries(p), existing...)
-	checkNoOverlap(t, all)
-	byDay, _ := totals(asEntries(p), loc)
-	if byDay["2026-12-07"] != 443 || byDay["2026-12-08"] != 0 || byDay["2026-12-09"] != 420 {
-		t.Errorf("new minutes per day: %v", byDay)
+func TestCarriedOverTicketKeepsOneMaximum(t *testing.T) {
+	cfg, loc := testConfig(t), mustLoc(t, "America/Chicago")
+	tickets := []Ticket{ticket("E-1", 3, "2026-12-03", "")}
+	before := asEntries(mustPlan(t, cfg, []string{"2026-12-03", "2026-12-04"}, loc, tickets, nil).Planned)[:1]
+	r := mustPlan(t, cfg, week, loc, tickets, before)
+	_, byTicket := totals(asEntries(r.Planned), loc)
+	if byTicket["E-1"] != 480 || r.Limits[0] != 480 {
+		t.Errorf("8h of 16h were used before, so 8h are left. Got %v, limit %v", byTicket, r.Limits)
 	}
 }
 
-func TestRerunAddsOnlyWhatIsMissing(t *testing.T) {
-	cfg := testConfig(t)
-	loc := mustLoc(t, "America/Chicago")
-	days := []string{"2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"}
-	tickets := []Ticket{ticket("E-1", 3, "2026-12-07"), ticket("E-2", 5, "2026-12-08"), ticket("E-3", 0, "2026-12-09")}
-	full := asEntries(plan(cfg, days, loc, tickets, nil))
-	_, want := totals(full, loc)
+func TestEstimateHoursComeFromConfig(t *testing.T) {
+	cfg, loc := testConfig(t), mustLoc(t, "America/Chicago")
+	cfg.EstimateHours["2"] = 6
+	_, byTicket := totals(asEntries(mustPlan(t, cfg, week, loc, []Ticket{ticket("E-1", 2, "2026-12-07", "")}, nil).Planned), loc)
+	if byTicket["E-1"] != 360 {
+		t.Errorf("got %v", byTicket)
+	}
+	_, err := plan(cfg, week, loc, []Ticket{ticket("E-8", 8, "2026-12-07", "")}, nil)
+	if err == nil || !strings.Contains(err.Error(), "E-8 (8)") {
+		t.Errorf("want an error naming the ticket, got %v", err)
+	}
+}
 
-	// Any interrupted run must be completed to the same result.
-	for n := 0; n <= len(full); n++ {
-		partial := slices.Clone(full[:n])
-		rest := asEntries(plan(cfg, days, loc, tickets, partial))
-		if n == len(full) && len(rest) != 0 {
-			t.Errorf("complete cycle got %d more entries", len(rest))
-		}
-		all := append(partial, rest...)
-		checkNoOverlap(t, all)
-		byDay, byTicket := totals(all, loc)
-		for _, d := range days {
-			if byDay[d] != 480 {
-				t.Errorf("after %d entries: %s has %d minutes", n, d, byDay[d])
-			}
-		}
-		for id, m := range want {
-			if byTicket[id] != m {
-				t.Errorf("after %d entries: %s has %d minutes, want %d", n, id, byTicket[id], m)
-			}
+func TestConfigRejectsBadEstimates(t *testing.T) {
+	for _, m := range []map[string]float64{nil, {"1": 1}, {"none": -1}, {"none": 1, "0": 1}, {"none": 1, "big": 8}, {"none": 1, "2.0": 4}} {
+		c := testConfig(t)
+		c.EstimateHours = m
+		if c.prepare() == nil {
+			t.Errorf("accepted %v", m)
 		}
 	}
 }
 
-func TestEntriesForOtherTicketsAreKept(t *testing.T) {
-	loc := mustLoc(t, "America/Chicago")
-	start := time.Date(2026, 12, 7, 9, 0, 0, 0, loc)
-	existing := []Entry{{Description: "E-9 Reassigned later", Start: start, Stop: start.Add(3 * time.Hour), Tags: []string{autoTag}}}
-	p := plan(testConfig(t), []string{"2026-12-07"}, loc, []Ticket{ticket("E-1", 1, "2026-12-07")}, existing)
-	if len(p) != 1 || p[0].Minutes != 300 || p[0].Start.Format("15:04") != "12:00" {
-		t.Errorf("got %+v", p)
+// TestRules checks the rules on many random cycles, including a run that is
+// interrupted after every possible number of entries.
+func TestRules(t *testing.T) {
+	cfg, loc := testConfig(t), mustLoc(t, "America/Chicago")
+	rng := rand.New(rand.NewPCG(1, 2))
+	estimates := []float64{0, 1, 2, 3, 5}
+	for round := range 300 {
+		var tickets []Ticket
+		for i := range 1 + rng.IntN(12) {
+			from := 5 + rng.IntN(8)
+			started, completed := fmt.Sprintf("2026-12-%02d", from), fmt.Sprintf("2026-12-%02d", from+rng.IntN(5))
+			if rng.IntN(5) == 0 {
+				started = ""
+			}
+			if rng.IntN(5) == 0 {
+				completed = ""
+			}
+			tickets = append(tickets, ticket(fmt.Sprintf("E-%d", i), estimates[rng.IntN(len(estimates))], started, completed))
+		}
+		var manual []Entry
+		for day := 7; day <= 11; day++ {
+			if rng.IntN(2) == 0 {
+				start := time.Date(2026, 12, day, 8+rng.IntN(8), rng.IntN(60), 0, 0, loc)
+				manual = append(manual, Entry{Description: "Meeting", Start: start, Stop: start.Add(time.Duration(1+rng.IntN(200)) * time.Minute)})
+			}
+		}
+		full := mustPlan(t, cfg, week, loc, tickets, manual)
+		auto := asEntries(full.Planned)
+		checkNoOverlap(t, append(slices.Clone(auto), manual...))
+		wantDay, wantTicket := totals(auto, loc)
+		manualDay, _ := totals(manual, loc)
+		for i, day := range week {
+			if sum := wantDay[day] + manualDay[day] + full.Missing[i]; sum != 480 {
+				t.Errorf("round %d: %s adds up to %d", round, day, sum)
+			}
+		}
+		for _, tk := range tickets {
+			if limit, _ := cfg.maxMinutes(tk); wantTicket[tk.Identifier] > limit {
+				t.Errorf("round %d: %s got %d of %d", round, tk.Identifier, wantTicket[tk.Identifier], limit)
+			}
+		}
+		for _, p := range full.Planned {
+			first, last := p.Ticket.openDays(loc)
+			if day := p.Start.Format(dateLayout); day < first || day > last {
+				t.Errorf("round %d: %s got time on %s, open %s to %s", round, p.Ticket.Identifier, day, first, last)
+			}
+		}
+		for n := 0; n <= len(auto); n++ {
+			done := append(slices.Clone(auto[:n]), manual...)
+			rest := asEntries(mustPlan(t, cfg, week, loc, tickets, done).Planned)
+			if n == len(auto) && len(rest) > 0 {
+				t.Errorf("round %d: second full run added %d entries", round, len(rest))
+			}
+			checkNoOverlap(t, append(slices.Clone(rest), done...))
+			gotDay, gotTicket := totals(append(slices.Clone(auto[:n]), rest...), loc)
+			if !maps.Equal(gotDay, wantDay) || !maps.Equal(gotTicket, wantTicket) {
+				t.Errorf("round %d: rerun after %d entries gave %v %v, want %v %v", round, n, gotDay, gotTicket, wantDay, wantTicket)
+			}
+		}
 	}
 }
 

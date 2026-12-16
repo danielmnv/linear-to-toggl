@@ -3,6 +3,7 @@
   "workspaceId": 0,
   "hoursPerDay": 8,
   "dayStart": "09:00",
+  "estimateHours": { "none": 1, "1": 1, "2": 4, "3": 16, "5": 40 },
   "skipDates": [],
   "fallbackProject": "General Backlog",
   "projectMap": {}

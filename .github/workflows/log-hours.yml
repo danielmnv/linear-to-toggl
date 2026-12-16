@@ -42,4 +42,9 @@ jobs:
           TOGGL_API_TOKEN: ${{ secrets.TOGGL_API_TOKEN }}
           CYCLE_DATE: ${{ inputs.date }}
           DRY_RUN: ${{ inputs.dry_run }}
-        run: go run . --date="$CYCLE_DATE" --dry-run="${DRY_RUN:-false}"
+        # "shell: bash" turns on pipefail, so a failed run is not hidden by tee.
+        shell: bash
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          trap 'echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          go run . --date="$CYCLE_DATE" --dry-run="${DRY_RUN:-false}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

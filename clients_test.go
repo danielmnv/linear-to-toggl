@@ -141,11 +141,11 @@ func TestRunWritesCycleOnce(t *testing.T) {
 		project[id] = e["project_id"].(float64)
 		total += e["duration"].(float64)
 	}
-	if total != 80*3600 {
-		t.Errorf("logged %v hours, want 80", total/3600)
+	if total != 49*3600 {
+		t.Errorf("logged %v hours, want 49", total/3600)
 	}
-	// Points 5, 1 (no estimate), 2 and 2 from the second team.
-	if seconds["ENG-1"] != 40*3600 || seconds["ENG-3"] != 8*3600 || seconds["ENG-4"] != 16*3600 || seconds["WEB-1"] != 16*3600 || len(seconds) != 4 {
+	// Points 5, none, 2, and 2 from the second team.
+	if seconds["ENG-1"] != 40*3600 || seconds["ENG-3"] != 1*3600 || seconds["ENG-4"] != 4*3600 || seconds["WEB-1"] != 4*3600 || len(seconds) != 4 {
 		t.Errorf("seconds per ticket: %v", seconds)
 	}
 	if project["ENG-1"] != 10 || project["ENG-3"] != 20 {
@@ -178,7 +178,7 @@ func TestDryRunWritesNothing(t *testing.T) {
 	if err := app.run(context.Background(), nil, true); err != nil {
 		t.Fatal(err)
 	}
-	if s.posts != 0 || !strings.Contains(out.String(), "80:00") {
+	if s.posts != 0 || !strings.Contains(out.String(), "Total new: 49:00") || !strings.Contains(out.String(), "Total           31:00") {
 		t.Errorf("posts=%d output:\n%s", s.posts, out)
 	}
 }

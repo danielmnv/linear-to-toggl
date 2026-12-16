@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"text/tabwriter"
 	"time"
 	_ "time/tzdata"
@@ -140,16 +141,33 @@ func (a *App) run(ctx context.Context, date *time.Time, dryRun bool) error {
 	}
 	first, _ := time.ParseInLocation(dateLayout, days[0], loc)
 	last, _ := time.ParseInLocation(dateLayout, days[len(days)-1], loc)
-	// Start a day early to catch entries that run past midnight.
-	existing, err := a.Toggl.entries(ctx, first.AddDate(0, 0, -1), last.AddDate(0, 0, 1), a.Now)
+	// Start a day early to catch entries that run past midnight, and go back up
+	// to 60 days to see what carried-over tickets got in earlier cycles.
+	from := first.AddDate(0, 0, -1)
+	for _, t := range tickets {
+		if t.StartedAt != nil && t.StartedAt.Before(from) {
+			from = *t.StartedAt
+		}
+	}
+	if oldest := a.Now.AddDate(0, 0, -60); from.Before(oldest) {
+		from = oldest
+	}
+	if needed := first.AddDate(0, 0, -1); from.After(needed) {
+		from = needed
+	}
+	existing, err := a.Toggl.entries(ctx, from, last.AddDate(0, 0, 1), a.Now)
 	if err != nil {
 		return err
 	}
 
-	planned := plan(a.Config, days, loc, tickets, existing)
-	a.report(tickets, planned, target)
+	result, err := plan(a.Config, days, loc, tickets, existing)
+	if err != nil {
+		return err
+	}
+	planned := result.Planned
+	a.report(days, tickets, result, target)
 	if len(planned) == 0 {
-		fmt.Fprintln(a.Out, "Toggl is already complete for this cycle. 0 new entries.")
+		fmt.Fprintln(a.Out, "Nothing to add. 0 new entries.")
 		return nil
 	}
 	if dryRun {
@@ -168,27 +186,24 @@ func (a *App) run(ctx context.Context, date *time.Time, dryRun bool) error {
 	return nil
 }
 
-func (a *App) report(tickets []Ticket, planned []Planned, target map[string]Project) {
+func (a *App) report(days []string, tickets []Ticket, result *Result, target map[string]Project) {
 	minutes := map[string]int{}
 	perDay := map[string]int{}
 	total := 0
-	for _, p := range planned {
+	for _, p := range result.Planned {
 		minutes[p.Ticket.Identifier] += p.Minutes
 		perDay[p.Start.Format(dateLayout)] += p.Minutes
 		total += p.Minutes
 	}
 	w := tabwriter.NewWriter(a.Out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "\nTICKET\tPOINTS\tNEW HOURS\tTOGGL PROJECT\tTITLE")
-	for _, t := range tickets {
-		points := "none (1)"
-		if t.Estimate > 0 {
-			points = fmt.Sprintf("%g", t.Estimate)
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", t.Identifier, points, hours(minutes[t.Identifier]), target[t.Identifier].Name, t.Title)
+	fmt.Fprintln(w, "\nTICKET\tPOINTS\tMAX\tNEW HOURS\tTOGGL PROJECT\tTITLE")
+	for i, t := range tickets {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", t.Identifier, estimateKey(t.Estimate), hours(result.Limits[i]),
+			hours(minutes[t.Identifier]), target[t.Identifier].Name, t.Title)
 	}
 	fmt.Fprintln(w, "\nDAY\tSTART\tHOURS\tTICKET\tDAY TOTAL (NEW)")
 	day := ""
-	for _, p := range planned {
+	for _, p := range result.Planned {
 		key, sum := p.Start.Format(dateLayout), ""
 		if key != day {
 			day, sum = key, hours(perDay[key])
@@ -196,7 +211,37 @@ func (a *App) report(tickets []Ticket, planned []Planned, target map[string]Proj
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", p.Start.Format("Mon 2006-01-02"), p.Start.Format("15:04"), hours(p.Minutes), p.Ticket.Identifier, sum)
 	}
 	w.Flush()
-	fmt.Fprintf(a.Out, "\nTotal new: %s in %d entries\n", hours(total), len(planned))
+	fmt.Fprintf(a.Out, "\nTotal new: %s in %d entries\n", hours(total), len(result.Planned))
+
+	missing := 0
+	for i, m := range result.Missing {
+		if m == 0 {
+			continue
+		}
+		if missing == 0 {
+			fmt.Fprintln(a.Out, "\nStill missing, add these yourself:")
+		}
+		missing += m
+		d, _ := time.Parse(dateLayout, days[i])
+		fmt.Fprintf(a.Out, "  %s  %s\n", d.Format("Mon 2006-01-02"), hours(m))
+	}
+	if missing > 0 {
+		fmt.Fprintf(a.Out, "  Total           %s\n", hours(missing))
+	}
+
+	var noHours []string
+	for i, t := range tickets {
+		if limit, _ := a.Config.maxMinutes(t); limit >= 5*a.Config.dayMinutes {
+			fmt.Fprintf(a.Out, "Warning: %s is estimated at a full week or more, consider breaking it up\n", t.Identifier)
+		}
+		if minutes[t.Identifier] == 0 && result.Limits[i] > 0 {
+			noHours = append(noHours, t.Identifier)
+		}
+	}
+	if len(noHours) > 0 {
+		fmt.Fprintf(a.Out, "\nNo new hours, because the days they were open are already full or logged:\n  %s\n", strings.Join(noHours, ", "))
+	}
+	fmt.Fprintln(a.Out)
 }
 
 func hours(minutes int) string {

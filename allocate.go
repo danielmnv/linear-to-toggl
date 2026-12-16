@@ -1,7 +1,8 @@
 package main
 
 import (
-	"math"
+	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -9,7 +10,7 @@ import (
 
 const (
 	autoTag = "linear-auto"
-	// quantum is the rounding step, in minutes.
+	// quantum is the rounding step for shares and the shortest usable gap, in minutes.
 	quantum = 15
 )
 
@@ -22,12 +23,17 @@ type Ticket struct {
 	CompletedAt *time.Time
 }
 
-// weight treats a missing or zero estimate as 1 point.
-func (t Ticket) weight() float64 {
-	if t.Estimate <= 0 {
-		return 1
+// openDays returns the first and last date the ticket was open, read in loc.
+// A missing date means there is no limit on that side.
+func (t Ticket) openDays(loc *time.Location) (first, last string) {
+	first, last = "0000-00-00", "9999-99-99"
+	if t.StartedAt != nil {
+		first = t.StartedAt.In(loc).Format(dateLayout)
 	}
-	return t.Estimate
+	if t.CompletedAt != nil {
+		last = t.CompletedAt.In(loc).Format(dateLayout)
+	}
+	return first, last
 }
 
 // Entry is a time entry, either already in Toggl or planned.
@@ -65,57 +71,58 @@ func workdays(start, end time.Time, loc *time.Location, skip map[string]bool) []
 	}
 }
 
-// split divides total minutes by ticket weight in quantum steps. The result
-// always adds up to total: leftover steps go to the largest remainders, and
-// minutes below one step go to the heaviest ticket.
-func split(total int, tickets []Ticket) []int {
-	out := make([]int, len(tickets))
-	if len(tickets) == 0 || total <= 0 {
-		return out
+// assign decides how many minutes each ticket gets on each day. It returns a
+// table indexed by day, then ticket. Tickets must be sorted by urgency. No
+// ticket gets more than its limit or any time outside its open days.
+func assign(days []string, free, limits []int, tickets []Ticket, loc *time.Location) [][]int {
+	want := make([][]int, len(days))
+	for d := range want {
+		want[d] = make([]int, len(tickets))
 	}
-	sum, heaviest := 0.0, 0
-	for i, t := range tickets {
-		sum += t.weight()
-		if t.weight() > tickets[heaviest].weight() {
-			heaviest = i
+	free = slices.Clone(free)
+	given := make([]int, len(tickets))
+	fill := func(upTo []int) {
+		for d, day := range days {
+			for i, t := range tickets {
+				first, last := t.openDays(loc)
+				if day < first || day > last {
+					continue
+				}
+				n := max(0, min(free[d], upTo[i]-given[i]))
+				want[d][i] += n
+				given[i] += n
+				free[d] -= n
+			}
 		}
 	}
-	steps := total / quantum
-	left := steps
-	remainders := make([]float64, len(tickets))
-	order := make([]int, len(tickets))
-	for i, t := range tickets {
-		share := float64(steps) * t.weight() / sum
-		whole := math.Floor(share + 1e-9)
-		out[i] = int(whole) * quantum
-		remainders[i] = share - whole
-		left -= int(whole)
-		order[i] = i
+
+	available, asked := 0, 0
+	for _, f := range free {
+		available += f
 	}
-	slices.SortStableFunc(order, func(a, b int) int {
-		switch {
-		case remainders[a] > remainders[b]+1e-9:
-			return -1
-		case remainders[b] > remainders[a]+1e-9:
-			return 1
+	for _, l := range limits {
+		asked += l
+	}
+	// Not enough time for every ticket's maximum: give each its share first, so
+	// the most urgent tickets don't take everything.
+	if asked > available {
+		shares := make([]int, len(limits))
+		for i, l := range limits {
+			shares[i] = l * available / asked / quantum * quantum
 		}
-		return 0
-	})
-	for i := 0; i < left; i++ {
-		out[order[i%len(order)]] += quantum
+		fill(shares)
 	}
-	out[heaviest] += total % quantum
-	return out
+	fill(limits)
+	return want
 }
 
 type span struct{ from, to int } // minutes after local midnight
 
 // dayState holds what is already logged on one workday.
 type dayState struct {
-	date  time.Time // local midnight
-	busy  []span
-	other int // minutes not created by this tool for the current tickets
-	auto  int // minutes this tool already logged for the current tickets
+	date time.Time // local midnight
+	busy []span
+	auto []int // minutes this tool already logged, per ticket
 }
 
 // clip returns the part of e inside the day as wall-clock minutes, plus its duration.
@@ -159,24 +166,59 @@ func (d dayState) gaps(startMinutes int) []span {
 	return out
 }
 
-// plan works out which entries are missing so every workday reaches the daily
-// target. Time already logged is kept: entries this tool made for the same
-// tickets count toward each ticket's share, and everything else reduces the
-// time available to share out.
-func plan(cfg *Config, days []string, loc *time.Location, tickets []Ticket, existing []Entry) []Planned {
-	tickets = slices.Clone(tickets)
-	slices.SortStableFunc(tickets, compareTickets)
+// Result is what plan decided.
+type Result struct {
+	Planned []Planned
+	// Missing is the time each workday still lacks after Planned, in minutes.
+	Missing []int
+	// Limits is the most time each ticket could get in this cycle, in minutes,
+	// in the order the tickets were given.
+	Limits []int
+}
+
+// plan works out which entries to add. The full result is calculated as if this
+// tool had never run on the cycle, then what it already logged is subtracted.
+// That way an interrupted run can be repeated and ends up the same. Entries made
+// by hand use up the day's time, but not the ticket's maximum.
+func plan(cfg *Config, days []string, loc *time.Location, given []Ticket, existing []Entry) (*Result, error) {
+	tickets := slices.Clone(given)
+	slices.SortStableFunc(tickets, func(a, b Ticket) int { return compareTickets(a, b, loc) })
 	index := map[string]int{}
+	limits := make([]int, len(tickets))
+	var unknown []string
 	for i, t := range tickets {
 		index[t.Identifier] = i
+		limit, ok := cfg.maxMinutes(t)
+		if !ok {
+			unknown = append(unknown, fmt.Sprintf("%s (%s)", t.Identifier, estimateKey(t.Estimate)))
+		}
+		limits[i] = limit
+	}
+	if len(unknown) > 0 {
+		return nil, fmt.Errorf("these tickets have an estimate that is not in estimateHours, nothing was written: %s", strings.Join(unknown, ", "))
 	}
 
-	logged := make([]int, len(tickets))
-	states := make([]dayState, 0, len(days))
-	total := 0
-	for _, key := range days {
-		date, _ := time.ParseInLocation(dateLayout, key, loc)
-		d := dayState{date: date}
+	// A ticket carried over from another cycle has already used part of its maximum.
+	outside := make([]int, len(tickets))
+	for _, e := range existing {
+		if i, mine := index[e.identifier()]; mine && slices.Contains(e.Tags, autoTag) && !slices.Contains(days, e.Start.In(loc).Format(dateLayout)) {
+			outside[i] += int(e.Stop.Sub(e.Start).Round(time.Minute) / time.Minute)
+		}
+	}
+	for i := range limits {
+		limits[i] = max(0, limits[i]-outside[i])
+	}
+
+	states := make([]dayState, len(days))
+	free := make([]int, len(days))
+	left := slices.Clone(limits)
+	for n, key := range days {
+		date, err := time.ParseInLocation(dateLayout, key, loc)
+		if err != nil {
+			return nil, err
+		}
+		d := dayState{date: date, auto: make([]int, len(tickets))}
+		free[n] = cfg.dayMinutes
 		for _, e := range existing {
 			s, minutes, ok := d.clip(e)
 			if !ok {
@@ -184,58 +226,53 @@ func plan(cfg *Config, days []string, loc *time.Location, tickets []Ticket, exis
 			}
 			d.busy = append(d.busy, s)
 			if i, mine := index[e.identifier()]; mine && slices.Contains(e.Tags, autoTag) {
-				d.auto += minutes
-				logged[i] += minutes
+				d.auto[i] += minutes
+				left[i] -= minutes
 			} else {
-				d.other += minutes
+				free[n] -= minutes
 			}
 		}
-		total += max(0, cfg.dayMinutes-d.other)
-		states = append(states, d)
+		free[n] = max(0, free[n])
+		states[n] = d
 	}
 
-	remaining := split(total, tickets)
-	for i := range remaining {
-		remaining[i] = max(0, remaining[i]-logged[i])
+	res := &Result{Missing: make([]int, len(days)), Limits: make([]int, len(given))}
+	for i, t := range given {
+		res.Limits[i] = limits[index[t.Identifier]]
 	}
-
-	var out []Planned
-	cur := 0
-	for _, d := range states {
-		free := cfg.dayMinutes - d.other - d.auto
-		for _, g := range d.gaps(cfg.startMinutes) {
-			for free > 0 && g.from < g.to {
-				for cur < len(tickets) && remaining[cur] == 0 {
-					cur++
+	want := assign(days, free, limits, tickets, loc)
+	for n, d := range states {
+		room := free[n]
+		for _, m := range d.auto {
+			room -= m
+		}
+		room = max(0, room)
+		gaps := d.gaps(cfg.startMinutes)
+		for i := range tickets {
+			need := max(0, min(want[n][i]-d.auto[i], left[i], room))
+			for need > 0 && len(gaps) > 0 {
+				g := &gaps[0]
+				m := min(need, g.to-g.from)
+				y, mon, day := d.date.Date()
+				res.Planned = append(res.Planned, Planned{tickets[i], time.Date(y, mon, day, 0, g.from, 0, 0, loc), m})
+				g.from += m
+				need -= m
+				left[i] -= m
+				room -= m
+				if g.from == g.to {
+					gaps = gaps[1:]
 				}
-				if cur == len(tickets) {
-					return out
-				}
-				n := min(free, g.to-g.from, remaining[cur])
-				y, m, day := d.date.Date()
-				out = append(out, Planned{tickets[cur], time.Date(y, m, day, 0, g.from, 0, 0, loc), n})
-				g.from += n
-				free -= n
-				remaining[cur] -= n
 			}
 		}
+		res.Missing[n] = room
 	}
-	return out
+	return res, nil
 }
 
-// compareTickets sorts by start date, then completion date, then identifier.
-func compareTickets(a, b Ticket) int {
-	when := func(t Ticket) time.Time {
-		if t.StartedAt != nil {
-			return *t.StartedAt
-		}
-		if t.CompletedAt != nil {
-			return *t.CompletedAt
-		}
-		return time.Time{}
-	}
-	if c := when(a).Compare(when(b)); c != 0 {
-		return c
-	}
-	return strings.Compare(a.Identifier, b.Identifier)
+// compareTickets puts the ticket that closed first at the front, then the one
+// that started first.
+func compareTickets(a, b Ticket, loc *time.Location) int {
+	aFirst, aLast := a.openDays(loc)
+	bFirst, bLast := b.openDays(loc)
+	return cmp.Or(cmp.Compare(aLast, bLast), cmp.Compare(aFirst, bFirst), cmp.Compare(a.Identifier, b.Identifier))
 }
