@@ -30,6 +30,9 @@ type Project struct {
 	ID     int64  `json:"id"`
 	Name   string `json:"name"`
 	Active bool   `json:"active"`
+	// Billable is copied to entries: some workspaces reject non-billable entries
+	// in billable projects.
+	Billable bool `json:"billable"`
 }
 
 const maxAttempts = 4
@@ -150,10 +153,11 @@ func (t *Toggl) entries(ctx context.Context, from, to, now time.Time) ([]Entry, 
 	return out, nil
 }
 
-func (t *Toggl) create(ctx context.Context, workspace, project int64, p Planned) error {
+func (t *Toggl) create(ctx context.Context, workspace int64, project Project, p Planned) error {
 	return t.do(ctx, http.MethodPost, fmt.Sprintf("/workspaces/%d/time_entries", workspace), map[string]any{
 		"workspace_id": workspace,
-		"project_id":   project,
+		"project_id":   project.ID,
+		"billable":     project.Billable,
 		"description":  p.Ticket.Identifier + " " + p.Ticket.Title,
 		"start":        p.Start.UTC().Format(time.RFC3339),
 		"duration":     p.Minutes * 60,

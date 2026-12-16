@@ -108,7 +108,7 @@ func fakeToggl(t *testing.T, s *togglState) *httptest.Server {
 	return srv
 }
 
-const goodProjects = `[{"id":10,"name":"checkout","active":true},{"id":20,"name":"General Backlog","active":true}]`
+const goodProjects = `[{"id":10,"name":"checkout","active":true,"billable":true},{"id":20,"name":"General Backlog","active":true,"billable":null}]`
 
 func newApp(t *testing.T, s *togglState, now time.Time) (*App, *bytes.Buffer, *[]time.Duration) {
 	t.Helper()
@@ -139,6 +139,9 @@ func TestRunWritesCycleOnce(t *testing.T) {
 		id, _, _ := strings.Cut(e["description"].(string), " ")
 		seconds[id] += e["duration"].(float64)
 		project[id] = e["project_id"].(float64)
+		if want := project[id] == 10; e["billable"] != want {
+			t.Errorf("%s: billable is %v, want %v", id, e["billable"], want)
+		}
 		total += e["duration"].(float64)
 	}
 	if total != 49*3600 {

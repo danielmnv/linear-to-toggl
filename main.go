@@ -178,7 +178,7 @@ func (a *App) run(ctx context.Context, date *time.Time, dryRun bool) error {
 		if i > 0 {
 			a.Toggl.Sleep(time.Second) // Toggl asks for about 1 request per second
 		}
-		if err := a.Toggl.create(ctx, workspace, target[p.Ticket.Identifier].ID, p); err != nil {
+		if err := a.Toggl.create(ctx, workspace, target[p.Ticket.Identifier], p); err != nil {
 			return fmt.Errorf("wrote %d of %d entries, run again to add the rest: %w", i, len(planned), err)
 		}
 	}
